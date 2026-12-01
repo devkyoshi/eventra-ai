@@ -15,11 +15,18 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
+
+# Load backend/.env before any event_planner import: venue_lookup resolves its
+# database path from the environment at import time. Real env vars win over
+# .env values (load_dotenv defaults to override=False).
+load_dotenv(Path(__file__).with_name(".env"))
 
 from event_planner.agents.coordinator import coordinator_node
 from event_planner.agents.venue import venue_node

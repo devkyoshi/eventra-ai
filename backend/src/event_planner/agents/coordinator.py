@@ -16,6 +16,29 @@ from event_planner.prompts.coordinator_prompt import COORDINATOR_SYSTEM_PROMPT
 from event_planner.state.event_state import EventState
 from event_planner.tools.requirements_validator import validate_requirements
 
+_REQUIRED_REQUIREMENT_FIELDS = (
+    "event_type",
+    "attendee_count",
+    "location",
+    "budget_lkr",
+    "event_date",
+    "duration_hours",
+    "special_requirements",
+)
+
+
+def _coordinator_response_problems(raw: object) -> list[str]:
+    """Light schema check used to request a corrected response from the LLM."""
+    if not isinstance(raw, dict):
+        return ["response must be a JSON object"]
+    if "clarification_needed" in raw:
+        return []
+    return [
+        f"missing required field: {field}"
+        for field in _REQUIRED_REQUIREMENT_FIELDS
+        if field not in raw
+    ]
+
 
 def coordinator_node(state: EventState) -> dict:
     """Parse and validate the user request into structured EventRequirements.
@@ -51,6 +74,7 @@ def coordinator_node(state: EventState) -> dict:
             COORDINATOR_SYSTEM_PROMPT,
             user_request,
             json_mode=True,
+            validator=_coordinator_response_problems,
         )
     except LLMError as exc:
         tracer.log(agent="coordinator", event_type="error", error=str(exc))

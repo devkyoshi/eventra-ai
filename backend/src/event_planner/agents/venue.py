@@ -35,6 +35,116 @@ logger = logging.getLogger(__name__)
 _VENUE_BUDGET_FRACTION = 0.60
 
 
+def _first_present(item: dict, *keys: str) -> object:
+    """Return the first key whose value is not None."""
+    for key in keys:
+        if item.get(key) is not None:
+            return item[key]
+    return None
+
+
+def _coerce_venue_id(value: object) -> int | None:
+    """Coerce an LLM-supplied id into an int, or return None if unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_str_list(value: object) -> list[str]:
+    """Keep only non-empty strings from an LLM-supplied list."""
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def _venue_response_problems(raw: object) -> list[str]:
+    """Light schema check used to request a corrected response from the LLM.
+
+    Deliberately permissive: a single bad entry is reported so the model can
+    fix it, but missing entries are allowed (the merge step degrades
+    gracefully to template-free/empty narratives).
+    """
+    if not isinstance(raw, dict):
+        return ["response must be a JSON object"]
+
+    venues = raw.get("venues")
+    if not isinstance(venues, list):
+        return ["'venues' must be a list of objects"]
+
+    problems: list[str] = []
+    for index, item in enumerate(venues):
+        if not isinstance(item, dict):
+            problems.append(f"venues[{index}] must be an object")
+            continue
+        if _coerce_venue_id(_first_present(item, "venue_id", "id")) is None:
+            problems.append(f"venues[{index}].venue_id must be an integer")
+        for field in ("pros", "cons"):
+            if field in item and not isinstance(item[field], list):
+                problems.append(f"venues[{index}].{field} must be a list")
+        if "weather_advisory" in item and not isinstance(
+            item["weather_advisory"], str
+        ):
+            problems.append(f"venues[{index}].weather_advisory must be a string")
+    return problems
+
+
+def _index_narratives(
+    llm_raw: object, valid_ids: set[int]
+) -> tuple[dict[int, dict], list[str]]:
+    """Map venue id -> normalised narrative, dropping unusable entries.
+
+    The model is not trusted to honour the schema: ids may be missing, use an
+    alternate key, arrive as strings, or reference an unknown venue. Any such
+    entry is skipped rather than crashing the request.
+
+    Returns:
+        (narratives_by_id, skipped_reasons)
+    """
+    if not isinstance(llm_raw, dict):
+        return {}, ["response is not a JSON object"]
+
+    venues = llm_raw.get("venues")
+    if not isinstance(venues, list):
+        return {}, ["'venues' is missing or not a list"]
+
+    by_id: dict[int, dict] = {}
+    skipped: list[str] = []
+
+    for index, item in enumerate(venues):
+        if not isinstance(item, dict):
+            skipped.append(f"venues[{index}]: not an object")
+            continue
+
+        venue_id = _coerce_venue_id(_first_present(item, "venue_id", "id"))
+        if venue_id is None:
+            skipped.append(f"venues[{index}]: missing usable venue_id")
+            continue
+        if venue_id not in valid_ids:
+            skipped.append(f"venues[{index}]: unknown venue_id {venue_id}")
+            continue
+        if venue_id in by_id:
+            skipped.append(f"venues[{index}]: duplicate venue_id {venue_id}")
+            continue
+
+        advisory = item.get("weather_advisory")
+        by_id[venue_id] = {
+            "pros": _coerce_str_list(item.get("pros")),
+            "cons": _coerce_str_list(item.get("cons")),
+            "weather_advisory": advisory if isinstance(advisory, str) else "",
+        }
+
+    return by_id, skipped
+
+
 def venue_node(state: EventState) -> dict:
     """Search venues and retrieve weather for the chosen event date.
 
@@ -337,19 +447,16 @@ def venue_node(state: EventState) -> dict:
     )
 
     llm_used_fallback = False
+    llm_raw: object
     t0 = time.monotonic_ns()
     try:
-        llm_raw: dict = llm_client.get_llm_response(
+        llm_raw = llm_client.get_llm_response(
             VENUE_SYSTEM_PROMPT,
             user_prompt,
             json_mode=True,
+            validator=_venue_response_problems,
         )
         llm_latency_ms = (time.monotonic_ns() - t0) // 1_000_000
-        logger.info(
-            "LLM responded in %dms | narratives_returned=%d",
-            llm_latency_ms, len(llm_raw.get("venues", [])),
-        )
-        logger.debug("LLM raw response: %s", json.dumps(llm_raw, ensure_ascii=False))
     except LLMError as exc:
         llm_latency_ms = (time.monotonic_ns() - t0) // 1_000_000
         llm_used_fallback = True
@@ -383,6 +490,31 @@ def venue_node(state: EventState) -> dict:
             ]
         }
 
+    # ── Normalise LLM output before it is merged with DB data ────────────────
+    llm_by_id, skipped_narratives = _index_narratives(
+        llm_raw, {v.id for v in top_venues}
+    )
+
+    logger.info(
+        "LLM responded in %dms | narratives=%d skipped=%d",
+        llm_latency_ms, len(llm_by_id), len(skipped_narratives),
+    )
+    logger.debug(
+        "LLM raw response: %s",
+        json.dumps(llm_raw, ensure_ascii=False, default=str),
+    )
+
+    if skipped_narratives:
+        logger.warning(
+            "discarded %d unusable LLM narrative(s): %s",
+            len(skipped_narratives), skipped_narratives,
+        )
+        tracer.log(
+            agent="venue",
+            event_type="error",
+            error=f"Discarded malformed LLM narratives: {skipped_narratives}",
+        )
+
     tracer.log(
         agent="venue",
         event_type="tool_call",
@@ -392,20 +524,15 @@ def venue_node(state: EventState) -> dict:
             "prompt_chars": len(user_prompt),
         },
         outputs={
-            "narrative_count": len(llm_raw.get("venues", [])),
+            "narrative_count": len(llm_by_id),
             "used_fallback": llm_used_fallback,
-            "venue_ids_returned": [
-                item.get("venue_id") for item in llm_raw.get("venues", [])
-            ],
+            "venue_ids_returned": sorted(llm_by_id),
+            "skipped_narratives": skipped_narratives,
         },
         latency_ms=llm_latency_ms,
     )
 
     # ── Merge DB data with LLM narratives ────────────────────────────────────
-    llm_by_id: dict[int, dict] = {
-        item["venue_id"]: item for item in llm_raw.get("venues", [])
-    }
-
     missing_narratives = [v.id for v in top_venues if v.id not in llm_by_id]
     if missing_narratives:
         logger.warning(
